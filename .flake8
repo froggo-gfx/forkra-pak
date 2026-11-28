@@ -1,5 +1,7 @@
 [flake8]
-ignore = C901,W503
+ignore = C901,W503,E203
 max-line-length = 100
 max-complexity = 10
 select = B,C,E,F,W,T4,B9
+# The server process starts before the main script's imports (see its top).
+per-file-ignores = FontraPakMain.py:E402

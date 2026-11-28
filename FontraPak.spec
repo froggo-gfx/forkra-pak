@@ -1,9 +1,30 @@
 # -*- mode: python ; coding: utf-8 -*-
+import argparse
+import os
+import pathlib
 import shutil
 import sys
 from importlib.metadata import PackageNotFoundError
 from PyInstaller.utils.hooks import collect_all, copy_metadata
-from fontra import __version__ as fontraVersion
+
+# shortcut: macOS and Linux are untested.
+if sys.platform != "win32":
+    raise SystemExit("Forkra builds only on Windows for now.")
+
+sys.path.insert(0, SPECPATH)
+import fontra
+from fontrapak import __version__ as appVersion
+from scripts.build_desktop import fetch_sdk_if_missing, finish_app
+
+# Arguments after `--`.
+parser = argparse.ArgumentParser()
+parser.add_argument("--type", choices=["standalone", "browser"], default="standalone")
+isBrowser = parser.parse_args().type == "browser"
+appName = "Forkra Browser" if isBrowser else "Forkra"
+
+fontraPackage = pathlib.Path(fontra.__file__).resolve().parent
+if not (fontraPackage / "client/editor.html").is_file():
+    raise SystemExit("No client bundle: run pip install -r requirements.txt")
 
 
 def buildWindowsVersionResource():
@@ -17,13 +38,12 @@ def buildWindowsVersionResource():
         VarStruct,
     )
 
-    y, m, patch, *extra = fontraVersion.split(".", maxsplit=3)
-    y, m, patch = [int(v) for v in (y, m, patch)]
+    major, minor, patch = [int(v) for v in appVersion.split(".")]
 
     return VSVersionInfo(
         ffi=FixedFileInfo(
-            filevers=(y, m, patch, 0),
-            prodvers=(y, m, patch, 0),
+            filevers=(major, minor, patch, 0),
+            prodvers=(major, minor, patch, 0),
             mask=0x3F,
             flags=0x0,
             OS=0x4,
@@ -37,16 +57,16 @@ def buildWindowsVersionResource():
                     StringTable(
                         "040904B0",
                         [
-                            StringStruct("CompanyName", "Fontra.xyz"),
-                            StringStruct("FileDescription", "Fontra Pak"),
-                            StringStruct("FileVersion", fontraVersion),
-                            StringStruct("InternalName", "Fontra Pak"),
+                            StringStruct("CompanyName", "Forkra contributors"),
+                            StringStruct("FileDescription", appName),
+                            StringStruct("FileVersion", appVersion),
+                            StringStruct("InternalName", appName),
                             StringStruct(
-                                "LegalCopyright", "© Google LLC, Just van Rossum"
+                                "LegalCopyright", "© Google LLC, Just van Rossum, Forkra contributors"
                             ),
-                            StringStruct("OriginalFilename", "Fontra Pak.exe"),
-                            StringStruct("ProductName", "Fontra Pak"),
-                            StringStruct("ProductVersion", fontraVersion),
+                            StringStruct("OriginalFilename", f"{appName}.exe"),
+                            StringStruct("ProductName", appName),
+                            StringStruct("ProductVersion", appVersion),
                         ],
                     )
                 ]
@@ -79,20 +99,49 @@ for module_name in modules_to_collect_all:
     except PackageNotFoundError:
         print("no metadata for", module_name)
 
+datas += [("fontrapak/assets", "fontrapak/assets")]
 
-datas += [("icon/FontraIcon.ico", "icon")]
+if sys.platform == "win32" and not isBrowser:
+    fetch_sdk_if_missing()
+    webview2Sdk = pathlib.Path("fontrapak/webview2_sdk")
+    datas += [(str(path), "fontrapak/webview2_sdk") for path in webview2Sdk.iterdir()]
+    tmp_ret = collect_all("comtypes")
+    datas += tmp_ret[0]
+    binaries += tmp_ret[1]
+    hiddenimports += tmp_ret[2]
+
+
+datas += [("icon/ForkraIcon.ico", "icon")]
 datas += [("style/*.qss", "style")]
 
 binaries_to_add = ["sr-aef"]
 for binary_name in binaries_to_add:
-    binaries.append([shutil.which(binary_name), "."])
+    binaries.append(
+        [
+            shutil.which(binary_name)
+            or shutil.which(binary_name, path=os.path.dirname(sys.executable)),
+            ".",
+        ]
+    )
 
+
+# Only reached via fontMath's fallback for a missing _version.py; setuptools_scm pulls in
+# setuptools, whose runtime hook costs 0.24 s per process.
+EXCLUDED_MODULES = [
+    "setuptools_scm",
+    "vcs_versioning",
+    "setuptools",
+    "pkg_resources",
+    "_distutils_hack",
+    "pytest",
+    "_pytest",
+]
 
 block_cipher = None
 
 
 a = Analysis(
-    ["FontraPakMain.py"],
+    ["ForkraBrowser.py" if isBrowser else "FontraPakMain.py"],
     pathex=[],
     binaries=binaries,
     datas=datas,
@@ -100,7 +149,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=EXCLUDED_MODULES + (["comtypes"] if isBrowser else []),
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
@@ -114,7 +163,7 @@ if sys.platform == "darwin":
         a.scripts,
         [],
         exclude_binaries=True,
-        name="Fontra Pak",
+        name=appName,
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
@@ -125,7 +174,7 @@ if sys.platform == "darwin":
         target_arch="universal2",
         codesign_identity=None,
         entitlements_file=None,
-        icon="icon/FontraIcon.ico",
+        icon="icon/ForkraIcon.ico",
     )
     coll = COLLECT(
         exe,
@@ -135,13 +184,13 @@ if sys.platform == "darwin":
         strip=False,
         upx=True,
         upx_exclude=[],
-        name="Fontra Pak",
+        name=appName,
     )
     app = BUNDLE(
         coll,
-        name="Fontra Pak.app",
-        icon="icon/FontraIcon.icns",
-        bundle_identifier="xyz.fontra.fontra-pak",
+        name=f"{appName}.app",
+        icon="icon/ForkraIcon.icns",
+        bundle_identifier="io.github.froggo-gfx.forkra",
         version=fontraVersion,
         info_plist={
             "CFBundleDocumentTypes": [
@@ -171,6 +220,36 @@ if sys.platform == "darwin":
             ],
         },
     )
+elif sys.platform == "win32":
+    # One-folder build: too large to unpack on every launch.
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name=appName,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon="icon/ForkraIcon.ico",
+        version=buildWindowsVersionResource(),
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.zipfiles,
+        a.datas,
+        strip=False,
+        upx=False,
+        name=appName,
+    )
 else:
     exe = EXE(
         pyz,
@@ -179,7 +258,7 @@ else:
         a.zipfiles,
         a.datas,
         [],
-        name="Fontra Pak" if sys.platform == "win32" else "fontrapak",
+        name=appName if sys.platform == "win32" else "fontrapak",
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
@@ -192,6 +271,13 @@ else:
         target_arch=None,
         codesign_identity=None,
         entitlements_file=None,
-        icon="icon/FontraIcon.ico",
+        icon="icon/ForkraIcon.ico",
         version=buildWindowsVersionResource() if sys.platform == "win32" else None,
     )
+
+
+finish_app(
+    pathlib.Path(DISTPATH) / appName,
+    fontraPackage,
+    "pyinstaller FontraPak.spec -y" + (" -- --type browser" if isBrowser else ""),
+)

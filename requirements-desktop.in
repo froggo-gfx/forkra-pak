@@ -1,0 +1,11 @@
+# Desktop build inputs.
+# Fontra itself comes from the local fork checkout: pip install -e <fontra fork>
+git+https://github.com/fontra/fontra-compile.git
+git+https://github.com/fontra/fontra-rcjk.git
+git+https://github.com/fontra/fontra-glyphs.git
+aiohttp==3.14.3
+setuptools==84.0.0
+psutil==7.2.2
+certifi==2026.7.22
+PyQt6
+comtypes==1.4.16; sys_platform == "win32"

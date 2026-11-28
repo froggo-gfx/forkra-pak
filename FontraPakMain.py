@@ -1,35 +1,48 @@
-import asyncio
+import multiprocessing
+import os
+import sys
+
+earlyServer = None
+if __name__ == "__main__":
+    # Frozen worker processes (server, export, Fontra's pool) run their target here and exit before
+    # the GUI-only imports.
+    multiprocessing.freeze_support()
+    if sys.platform == "win32":
+        # Start the server first, before loading anything else; runDesktopApp adopts it.
+        from PyQt6.QtCore import QCoreApplication
+
+        QCoreApplication.setApplicationName("Forkra")  # the server's cache folder
+
+        from PyQt6.QtCore import QSettings
+
+        from fontrapak.server_process import ServerProcess
+        from fontrapak.smoke import startup_args
+
+        earlyServer = ServerProcess()
+        # Command-line fonts start opening once the server is up.
+        readOnly = QSettings("Forkra", "Forkra").value(
+            "openFontsInReadOnlyMode", False, type=bool
+        )
+        for path in startup_args(sys.argv)[2]:
+            earlyServer.preopen(path, readOnly)
+
 import hashlib
 import json
 import logging
-import multiprocessing
-import os
 import pathlib
 import secrets
 import signal
-import sys
 import tempfile
 import threading
-import traceback
 import webbrowser
-from contextlib import aclosing
-from dataclasses import dataclass
-from datetime import datetime
 from random import random
-from urllib.parse import quote
 from urllib.request import urlopen
 
 import certifi
 import psutil
+from importlib.metadata import entry_points
+
 from fontra import __version__ as fontraVersion
-from fontra.backends import getFileSystemBackend, newFileSystemBackend
-from fontra.backends.copy import copyFont
-from fontra.backends.populate import createNewFontAndPopulate
-from fontra.core.classes import DiscreteFontAxis
-from fontra.core.server import FontraServer, findFreeTCPPort
-from fontra.core.urlfragment import dumpURLFragment
-from fontra.filesystem.projectmanager import FileSystemProjectManager, fileExtensions
-from fontTools.ttLib.woff2 import compress as woff2Compress
 from PyQt6.QtCore import (
     QEvent,
     QFileInfo,
@@ -55,20 +68,26 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
-    QProgressDialog,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-fileTypes = [
-    # name, extension
-    ("Fontra", "fontra"),
-    ("Designspace", "designspace"),
-    ("Unified Font Object", "ufo"),
-    ("RoboCJK", "rcjk"),
-]
+from fontrapak import REPOSITORY, __version__
+from fontrapak.exports import ExportController
+from fontrapak.font_operations import (
+    FontraPakExportManager,
+    ProjectOpenListener,
+    fileTypes,
+)
+from fontrapak.projects import project_url
+
+# Same as fontra.filesystem.projectmanager; importing it would load the server stack into the GUI
+# process (and again in the server).
+fileExtensions = {
+    f".{ep.name}" for ep in entry_points(group="fontra.filesystem.backends")
+}
 
 fileTypesMapping = {
     f"{name} (*.{extension})": f".{extension}" for name, extension in fileTypes
@@ -78,24 +97,13 @@ fileTypesMappingForNewFont = {
     key: value for key, value in fileTypesMapping.items() if "rcjk" not in value
 }
 
-exportFileTypes = [
-    # name, extension
-    ("TrueType", "ttf"),
-    ("OpenType", "otf"),
-    ("Webfont", "woff2"),
-] + fileTypes
 
-exportFileTypesMapping = {
-    f"{name} (*.{extension})": f".{extension}" for name, extension in exportFileTypes
-}
-
-exportExtensionMapping = {v: k for k, v in exportFileTypesMapping.items()}
+latestReleasePageURL = f"https://github.com/{REPOSITORY}/releases/latest"
 
 openFontFilter = f"Fonts ({' '.join(f'*{ext}' for ext in sorted(fileExtensions))})"
 
 changelogURL = "https://fontra.xyz/changelog.html"
 docsURL = "https://docs.fontra.xyz"
-latestReleasePageURL = "https://github.com/fontra/fontra-pak/releases/latest"
 
 
 def resourcePath(relativePath):
@@ -130,7 +138,14 @@ def openURL(url):
                 os.environ[name] = value
 
 
-applicationSettings = QSettings("xyz.fontra", "FontraPak")
+applicationSettings = QSettings("Forkra", "Forkra")
+
+logger = logging.getLogger("fontrapak")
+PROBE_TIMEOUT_MS = 90_000
+# shortcut: hidden, with its update check, until Forkra has GitHub releases.
+SHOW_DOWNLOAD_BUTTON = False
+# shortcut: the docs are upstream Fontra's; enable when Forkra has its own.
+SHOW_DOCS_BUTTON = False
 
 
 class FontraApplication(QApplication):
@@ -229,11 +244,17 @@ class DropAreaFrame(QFrame):
 
 
 class FontraMainWidget(QMainWindow):
-    def __init__(self, port):
+    def __init__(self, port, opener=None, embedded=False):
         super().__init__()
         self.port = port
+        self.opener = opener or (lambda path: openFile(path, self.port))
+        self.embedded = embedded
+        self.dialogParent = self
+        self.exports = ExportController(self, applicationSettings)
         self.openProjects = set()
         self.preferencesWindow = None
+
+        from fontrapak.home import based_on_label
 
         menuBar = self.menuBar()
 
@@ -261,15 +282,22 @@ class FontraMainWidget(QMainWindow):
         ).setMenuRole(QAction.MenuRole.QuitRole)
 
         helpMenu = menuBar.addMenu("&Help")
-        helpMenu.addAction("Documentation", lambda: openURL(docsURL))
-        helpMenu.addAction("Changelog", lambda: openURL(changelogURL))
+        helpMenu.addAction("Documentation", lambda: openURL(docsURL)).setVisible(
+            SHOW_DOCS_BUTTON
+        )
+        helpMenu.addAction("Changelog", lambda: openURL(changelogURL)).setVisible(
+            SHOW_DOCS_BUTTON
+        )
         helpMenu.addSeparator()
-        helpMenu.addAction("Download latest Fontra Pak", self.goToLatestDownload)
-        helpMenu.addAction("About Fontra Pak", self.aboutFontra).setMenuRole(
+        helpMenu.addAction("Download latest Forkra", self.goToLatestDownload).setVisible(
+            SHOW_DOWNLOAD_BUTTON
+        )
+        helpMenu.addAction("About Forkra", self.aboutFontra).setMenuRole(
             QAction.MenuRole.AboutRole
         )
 
-        self.setWindowTitle("Fontra Pak")
+        self.setWindowTitle("Forkra")
+        self.resize(720, 480)
 
         self.resize(applicationSettings.value("size", QSize(720, 480)))
         self.move(applicationSettings.value("pos", QPoint(50, 50)))
@@ -291,7 +319,12 @@ class FontraMainWidget(QMainWindow):
         buttonsLayout.addWidget(buttonOpen)
         buttonsLayout.addStretch()
 
-        if sys.platform in {"darwin", "win32", "linux"} and not runningAsFlatpak():
+        if (
+            SHOW_DOWNLOAD_BUTTON
+            and not embedded
+            and sys.platform in {"darwin", "win32", "linux"}
+            and not runningAsFlatpak()
+        ):
             self.downloadButton = QPushButton("‼️ A new version is available ‼️", self)
             self.downloadButton.setSizePolicy(
                 QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
@@ -353,15 +386,21 @@ class FontraMainWidget(QMainWindow):
         layout.addWidget(QLabel("Sample text:"))
         layout.addWidget(self.sampleTextBox)
 
+        layout.addWidget(
+            QLabel(f"Forkra {__version__}. {based_on_label(fontraVersion)}")
+        )
+
         widget = QWidget()
         widget.setLayout(layout)
         self.setCentralWidget(widget)
+        if not embedded:
+            self.show()
 
     def closeEvent(self, event):
         if self.openProjects:
             response = showMessageDialog(
                 "There are still open fonts, are you sure you want to quit?",
-                "Quitting Fontra Pak will cause open browser tabs to stop working.",
+                "Quitting Forkra will cause open browser tabs to stop working.",
                 buttons=QMessageBox.StandardButton.Close
                 | QMessageBox.StandardButton.Cancel,
                 defaultButton=QMessageBox.StandardButton.Cancel,
@@ -373,7 +412,8 @@ class FontraMainWidget(QMainWindow):
         applicationSettings.setValue("size", self.size())
         applicationSettings.setValue("pos", self.pos())
 
-        QApplication.closeAllWindows()
+        if self.preferencesWindow is not None:
+            self.preferencesWindow.close()
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -389,10 +429,8 @@ class FontraMainWidget(QMainWindow):
         self.dropAreaFrame.setDropping(False)
 
         files = [u.toLocalFile() for u in event.mimeData().urls()]
-        fontPaths = self._filterFontPaths(files)
-
-        for path in fontPaths:
-            openFile(path, self.port)
+        for path in self._filterFontPaths(files):
+            self.opener(path)
 
         event.acceptProposedAction()
 
@@ -407,7 +445,7 @@ class FontraMainWidget(QMainWindow):
 
     def newFont(self):
         fontPath, fileType = QFileDialog.getSaveFileName(
-            self,
+            self.dialogParent,
             "New Font...",
             os.path.join(self.activeFolder, "Untitled"),
             ";;".join(fileTypesMappingForNewFont),
@@ -422,14 +460,20 @@ class FontraMainWidget(QMainWindow):
         applicationSettings.setValue("activeFolder", os.path.dirname(fontPath))
 
         # Create a new empty project on disk
+        import asyncio
+
+        from fontra.backends.populate import createNewFontAndPopulate
+
         try:
             asyncio.run(createNewFontAndPopulate(fontPath))
         except Exception as e:
-            showMessageDialog("The new font could not be saved", repr(e), parent=self)
+            showMessageDialog(
+                "The new font could not be saved", repr(e), parent=self.dialogParent
+            )
             return
 
         if os.path.exists(fontPath):
-            openFile(fontPath, self.port)
+            self.opener(fontPath)
 
     def openFont(self):
         dialog = OpenFontDialog(self, self.activeFolder)
@@ -450,7 +494,7 @@ class FontraMainWidget(QMainWindow):
             showMessageDialog(
                 "Cannot open " + ", ".join(notFonts),
                 "Not a font, or not a supported font format",
-                parent=self,
+                parent=self.dialogParent,
             )
         return fontPaths
 
@@ -466,7 +510,7 @@ class FontraMainWidget(QMainWindow):
         for path in recentFiles:
             self.recentMenu.addAction(
                 pathlib.Path(path).name,
-                lambda checked=False, path=path: openFile(path, self.port),
+                lambda checked=False, path=path: self.opener(path),
             ).setToolTip(path)
 
         self.recentMenu.addSeparator()
@@ -495,99 +539,8 @@ class FontraMainWidget(QMainWindow):
             print("unknown server action:", action)
 
     def exportAs(self, path, options):
-        sourcePath = pathlib.Path(path)
-        fileExtension = options["format"]
-
-        wFlags = self.windowFlags()
-        self.setWindowFlags(wFlags | Qt.WindowType.WindowStaysOnTopHint)
-        self.show()
-        self.setWindowFlags(wFlags)
-        self.show()
-
-        destPath, fileType = QFileDialog.getSaveFileName(
-            self,
-            "Export font...",
-            os.path.join(self.activeFolder, sourcePath.stem),
-            exportExtensionMapping["." + fileExtension],
-        )
-
-        if not destPath:
-            # User cancelled
-            return
-
-        destPath = getFontPath(destPath, fileType, exportFileTypesMapping)
-
-        applicationSettings.setValue("activeFolder", os.path.dirname(destPath))
-
-        destPath = pathlib.Path(destPath)
-
-        if sourcePath == destPath:
-            showMessageDialog(
-                "Cannot export font",
-                "The destination file cannot be the same as the source file",
-                parent=self,
-            )
-            return
-
-        self.doExportAs(sourcePath, destPath, fileExtension)
-
-    def doExportAs(self, sourcePath, destPath, fileExtension):
-        logFilePath = tempfile.NamedTemporaryFile().name
-
-        exportProcess = multiprocessing.Process(
-            target=exportFontToPath,
-            args=(sourcePath, destPath, fileExtension, logFilePath),
-        )
-
-        cancelled = False
-
-        def cancelExport():
-            nonlocal cancelled
-            cancelled = True
-            assert exportProcess.pid is not None
-            os.kill(exportProcess.pid, signal.SIGINT)
-
-        progressDialog = QProgressDialog(
-            f"Exporting “{os.path.basename(destPath)}”", "Cancel", 0, 0
-        )
-        progressCancelButton = QPushButton("Cancel")
-        progressCancelButton.clicked.connect(cancelExport)
-
-        progressDialog.setCancelButton(progressCancelButton)
-        progressDialog.setWindowTitle(f"Export as {fileExtension}")
-        progressDialog.show()
-
-        exportProcess.start()
-
-        def exportFinished():
-            if cancelled:
-                return
-
-            progressDialog.cancel()
-
-            try:
-                if exportProcess.exitcode:
-                    with open(logFilePath, encoding="utf-8") as logFile:
-                        logFile.seek(0)
-                        logData = logFile.read()
-                        logLines = logData.splitlines()
-                        infoText = (
-                            logLines[-1] if logLines else "The reason is not clear."
-                        )
-                        showMessageDialog(
-                            "The font could not be exported",
-                            infoText,
-                            detailedText=logData,
-                            parent=self,
-                        )
-            finally:
-                os.unlink(logFilePath)
-
-        def exportProcessJoin():
-            exportProcess.join()
-            callInMainThread(exportFinished)
-
-        callInNewThread(exportProcessJoin)
+        self.exports.dialog_parent = self.dialogParent
+        self.exports.export_as(path, options)
 
     def projectOpened(self, projectIdentifier):
         self.openProjects.add(projectIdentifier)
@@ -599,14 +552,12 @@ class FontraMainWidget(QMainWindow):
         QTimer.singleShot(msDelay, lambda: callInNewThread(self._checkForUpdate))
 
     def _checkForUpdate(self):
-        if "dev" in fontraVersion:
-            return
+        logger.info("checking for an update")
 
-        print(f"Checking for update on {datetime.now()}")
+        latestVersion, _ = fetchLatestReleaseInfo()
 
-        latestVersion, downloadURL = fetchLatestReleaseInfo()
-
-        if downloadURL is not None and latestVersion != fontraVersion:
+        # 0.0.0 means the check failed.
+        if latestVersion not in ("0.0.0", __version__, f"v{__version__}"):
             callInMainThread(self.downloadButton.setVisible, True)
         else:
             # Try again in a bit more than a day
@@ -625,9 +576,11 @@ class FontraMainWidget(QMainWindow):
         openURL(downloadURL)
 
     def aboutFontra(self):
+        from fontrapak.home import based_on_label
+
         showMessageDialog(
-            "Fontra",
-            f"Version: {fontraVersion}",
+            "Forkra",
+            f"Forkra {__version__}. {based_on_label(fontraVersion)}",
             icon=QMessageBox.Icon.Information,
             buttons=QMessageBox.StandardButton.Ok,
             defaultButton=QMessageBox.StandardButton.Ok,
@@ -639,7 +592,7 @@ class PreferencesWindow(QWidget):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("Fontra Pak Preferences")
+        self.setWindowTitle("Forkra Preferences")
         self.setMinimumWidth(450)
         self.setMinimumHeight(100)
         self.setMaximumHeight(100)
@@ -690,14 +643,13 @@ def fetchLatestReleaseInfo() -> tuple[str, str | None]:
     try:
         return _fetchLatestReleaseInfo()
     except Exception:
-        print("Failed to fetch release info")
-        traceback.print_exc()
+        logger.warning("failed to fetch release info", exc_info=True)
 
     return "0.0.0", None
 
 
 def _fetchLatestReleaseInfo() -> tuple[str, str | None]:
-    url = "https://api.github.com/repos/fontra/fontra-pak/releases/latest"
+    url = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
     response = urlopen(url)
     latestRelease = json.loads(response.read().decode("utf-8"))
     latestVersion = latestRelease["tag_name"]
@@ -707,7 +659,7 @@ def _fetchLatestReleaseInfo() -> tuple[str, str | None]:
         case "darwin":
             assetNamePart = "MacOS"
         case "win32":
-            assetNamePart = "Windows-Installer"
+            assetNamePart = "Browser"
         case "linux":
             assetNamePart = "Ubuntu"
 
@@ -721,72 +673,6 @@ def _fetchLatestReleaseInfo() -> tuple[str, str | None]:
     return latestVersion, assetInfos[0]["browser_download_url"] if assetInfos else None
 
 
-def exportFontToPath(sourcePath, destPath, fileExtension, logFilePath):
-    logFile = open(logFilePath, "w")
-    sys.stdout = sys.stderr = logFile
-
-    try:
-        asyncio.run(exportFontToPathAsync(sourcePath, destPath, fileExtension))
-    finally:
-        logFile.flush()
-
-
-async def exportFontToPathAsync(sourcePath, destPath, fileExtension):
-    sourcePath = pathlib.Path(sourcePath)
-    destPath = pathlib.Path(destPath)
-    if fileExtension == "woff2":
-        with tempfile.TemporaryDirectory() as tmpDir:
-            tmpTtfPath = pathlib.Path(tmpDir) / (destPath.stem + ".ttf")
-            await exportFontToPathAsync(sourcePath, tmpTtfPath, "ttf")
-            woff2Compress(str(tmpTtfPath), str(destPath))
-        return
-
-    sourceBackend = getFileSystemBackend(sourcePath)
-
-    if fileExtension in {"ttf", "otf"}:
-        from fontra.workflow.workflow import Workflow
-
-        continueOnError = False
-
-        # For now, we drop discrete axes, and only export the default
-        axes = await sourceBackend.getAxes()
-        discreteAxisNames = [
-            axis.name for axis in axes.axes if isinstance(axis, DiscreteFontAxis)
-        ]
-
-        dropDiscreteAxes = (
-            [dict(filter="subset-axes", dropAxisNames=discreteAxisNames)]
-            if discreteAxisNames
-            else []
-        )
-
-        config = dict(
-            steps=dropDiscreteAxes
-            + [
-                dict(filter="decompose-composites", onlyVariableComposites=True),
-                dict(filter="propagate-anchors"),
-                dict(filter="drop-unreachable-glyphs"),
-                dict(
-                    output="compile-fontmake",
-                    destination=destPath.name,
-                    options={"verbose": "DEBUG", "overlaps-backend": "pathops"},
-                ),
-            ]
-        )
-
-        workflow = Workflow(config=config, parentDir=sourcePath.parent)
-
-        async with workflow.endPoints(sourceBackend) as endPoints:
-            assert endPoints.endPoint is not None
-
-            for output in endPoints.outputs:
-                await output.process(destPath.parent, continueOnError=continueOnError)
-    else:
-        destBackend = newFileSystemBackend(destPath)
-        async with aclosing(sourceBackend), aclosing(destBackend):
-            await copyFont(sourceBackend, destBackend)
-
-
 def openFile(path, port):
     path = pathlib.Path(path).resolve()
 
@@ -794,22 +680,9 @@ def openFile(path, port):
     recentFiles = [p for p in recentFiles if p != str(path)]
     applicationSettings.setValue("recentFiles", [str(path), *recentFiles][:10])
 
-    assert path.is_absolute()
-    parts = list(path.parts)
-    if not path.drive:
-        assert parts[0] == "/"
-        del parts[0]
-    path = "/".join(quote(part, safe="") for part in parts)
-
     readOnly = applicationSettings.value("openFontsInReadOnlyMode", False, type=bool)
     sampleText = applicationSettings.value("editorSampleText", "")
-    urlFragment = dumpURLFragment({"text": sampleText}) if sampleText else ""
-    view = "editor" if sampleText else "fontoverview"
-
-    readOnlyStr = "&read-only=true" if readOnly else ""
-    openURL(
-        f"http://localhost:{port}/{view}.html?project={path}{readOnlyStr}{urlFragment}"
-    )
+    openURL(project_url(f"http://localhost:{port}", path, readOnly, sampleText))
 
 
 def showMessageDialog(
@@ -822,7 +695,7 @@ def showMessageDialog(
     parent=None,
 ):
     dialog = QMessageBox(parent)
-    dialog.setWindowTitle("Fontra Pak")
+    dialog.setWindowTitle("Forkra")
     if icon is not None:
         dialog.setIcon(icon)
     dialog.setText(message)
@@ -839,34 +712,13 @@ def showMessageDialog(
     return dialog.exec()
 
 
-@dataclass
-class FontraPakExportManager:
-    appQueue: multiprocessing.Queue
-
-    def getSupportedExportFormats(self):
-        return [typ for (_name, typ) in exportFileTypes]
-
-    async def exportAs(self, projectIdentifier, options):
-        self.appQueue.put(("exportAs", (projectIdentifier, options)))
-
-
-@dataclass
-class ProjectOpenListener:
-    appQueue: multiprocessing.Queue
-
-    def projectOpened(self, projectIdentifier: str) -> None:
-        self.appQueue.put(("projectOpened", (projectIdentifier,)))
-
-    def projectClosed(self, projectIdentifier: str) -> None:
-        self.appQueue.put(("projectClosed", (projectIdentifier,)))
-
-
 def runFontraServer(host, port, pluginsDirectory, queue):
-    logging.basicConfig(
-        format="%(asctime)s %(name)-17s %(levelname)-8s %(message)s",
-        level=logging.INFO,
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    from fontra.core.server import FontraServer
+    from fontra.filesystem.projectmanager import FileSystemProjectManager
+
+    from fontrapak.smoke import setup_logging
+
+    setup_logging("browser-server")
 
     projectManager = FileSystemProjectManager(
         None,
@@ -928,6 +780,152 @@ def queueGetter(queue, callback):
         callInMainThread(callback, item)
 
 
+def _openForwardedPaths(desktop, paths):
+    if not paths:
+        desktop.window.show()
+        desktop.window.raise_()
+        desktop.window.activateWindow()
+        return
+    for path in paths:
+        desktop.openPath(path)
+
+
+def _discardEarlyServer():
+    if earlyServer is not None:
+        earlyServer.discard()
+
+
+def runDesktopApp():
+    from fontrapak import smoke
+    from fontrapak.app import DesktopApp
+    from fontrapak.home import show_crash_notice
+    from fontrapak.platform import InstanceRouter
+    from fontrapak.server import ServerController
+    from fontrapak.smoke import session_summary, setup_logging, startup_args
+    from fontrapak.webview2 import ensure_runtime, warm_up, webview2_description
+
+    setup_logging()
+    logger.info("%s", session_summary())
+    # FreeType reads installed fonts several times faster than DirectWrite and still applies
+    # variable axes.
+    app = QApplication(sys.argv + ["-platform", "windows:fontengine=freetype"])
+    app.setApplicationName("Forkra")
+    app.setWindowIcon(QIcon(str(resourcePath("icon/ForkraIcon.ico"))))
+    isTestStartup, probeResult, paths = startup_args(sys.argv)
+
+    if isTestStartup:
+        # Smoke tests use an isolated identity so they never forward into a real session.
+        router = InstanceRouter(
+            "forkra-test-" + secrets.token_hex(4),
+            state_dir=pathlib.Path(tempfile.mkdtemp(prefix="forkra-test-")),
+        )
+    else:
+        router = InstanceRouter("forkra")
+    if router.forward_or_listen(paths):
+        _discardEarlyServer()
+        return 0
+    if not ensure_runtime():
+        _discardEarlyServer()
+        return 1
+    logger.info("engine: %s", webview2_description())
+    warm_up()  # the browser process starts while the window is built
+
+    # Adopts the server started at the top of this file (none when imported).
+    server = ServerController(parent=app, worker=earlyServer)
+    server.start()
+    desktop = DesktopApp(
+        app,
+        lambda opener: FontraMainWidget(None, opener=opener, embedded=True),
+        applicationSettings,
+        paths,
+        version=fontraVersion,
+        server=server,
+    )
+    desktop.instanceRouter = router  # hold the lock for the process lifetime
+    router.pathsReceived.connect(lambda paths: _openForwardedPaths(desktop, paths))
+
+    probe = None
+    if isTestStartup:
+        probe = _startupProbe(desktop, probeResult, bool(paths))
+    else:
+        _watchForCrashes(desktop, smoke, show_crash_notice)
+
+    code = desktop.run()
+    if not isTestStartup:
+        smoke.end_session()
+    if probe is not None:
+        if desktop.server.state == "stopped":
+            probe.succeed()
+        else:
+            probe.fail(probe.data["stage"], f"server state {desktop.server.state}")
+        print("test-startup")  # legacy stdout marker; absent in windowed builds
+        return 0 if probe.data["ok"] else 1
+    return code
+
+
+def _watchForCrashes(desktop, smoke, show_crash_notice):
+    """Report the last session's crash and this session's first internal error; never during a
+    smoke test."""
+    if smoke.begin_session():
+        logger.warning("the last session did not end cleanly")
+        QTimer.singleShot(
+            0,
+            lambda: show_crash_notice(
+                desktop.window, "The last Forkra session ended unexpectedly."
+            ),
+        )
+
+    def uncaught():
+        smoke.on_uncaught = None
+        QTimer.singleShot(
+            0,
+            lambda: show_crash_notice(
+                desktop.window,
+                "Forkra hit an internal error. Save your work and restart.",
+            ),
+        )
+
+    smoke.on_uncaught = uncaught
+
+
+def _startupProbe(desktop, resultPath, expectView):
+    from fontrapak.smoke import StartupProbe
+
+    probe = StartupProbe(resultPath, expectView)
+
+    def quit():
+        probe.stage("closing")
+        desktop.window.close()
+
+    def serverReady(origin):
+        probe.stage("server")
+        if not expectView:
+            QTimer.singleShot(500, quit)
+
+    def viewReady(tabId, ok, error):
+        if ok:
+            probe.stage("view")
+            QTimer.singleShot(500, quit)
+        else:
+            probe.fail("view", error or "the project did not load")
+            desktop.window.close()  # still quit cleanly: the server must stop
+
+    def failed(message):
+        probe.fail(probe.data["stage"], message)
+        desktop.app.exit(1)
+
+    def timeout():
+        probe.fail(probe.data["stage"], "timed out")
+        desktop.server.force_stop()
+        desktop.app.exit(1)
+
+    desktop.server.ready.connect(serverReady)
+    desktop.server.failed.connect(failed)
+    desktop.window.viewReady.connect(viewReady)
+    QTimer.singleShot(PROBE_TIMEOUT_MS, timeout)
+    return probe
+
+
 def openPathsFromArguments(args, port):
     """Open fonts passed on the command line (e.g. from a file manager)."""
     for arg in args:
@@ -940,7 +938,7 @@ def getSingleInstanceName():
     # checkout) gets its own name, so copies never hand files to each other.
     appPath = sys.executable if getattr(sys, "frozen", False) else __file__
     digest = hashlib.sha256(os.path.realpath(appPath).encode("utf-8")).hexdigest()
-    return f"xyz.fontra.FontraPak.{digest[:12]}"
+    return f"Forkra.Browser.{digest[:12]}"
 
 
 singleInstanceName = getSingleInstanceName()
@@ -1005,8 +1003,27 @@ class SingleInstanceServer(QObject):
                 openFile(path, self.port)
 
 
+def requireWindows():
+    # shortcut: macOS and Linux are untested.
+    if sys.platform != "win32":
+        sys.exit("Forkra runs only on Windows for now.")
+
+
 def main():
+    requireWindows()
     os.environ["SSL_CERT_FILE"] = certifi.where()
+    sys.exit(runDesktopApp())
+
+
+def browserMain():
+    requireWindows()
+    from fontrapak.smoke import session_summary, setup_logging
+
+    os.environ["SSL_CERT_FILE"] = certifi.where()
+    setup_logging("browser")
+    logger.info("%s", session_summary())
+
+    from fontra.core.server import findFreeTCPPort
 
     queue = multiprocessing.Queue()
     host = "localhost"
@@ -1023,7 +1040,7 @@ def main():
     serverProcess.start()
 
     app = FontraApplication(sys.argv, port)
-    app.setWindowIcon(QIcon(str(resourcePath("icon/FontraIcon.ico"))))
+    app.setWindowIcon(QIcon(str(resourcePath("icon/ForkraIcon.ico"))))
 
     # macOS already hands files to the running instance itself
     singleInstance = sys.platform != "darwin" and "--new-instance" not in sys.argv

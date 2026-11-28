@@ -1,0 +1,81 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>ascender</key>
+    <integer>700</integer>
+    <key>capHeight</key>
+    <integer>700</integer>
+    <key>copyright</key>
+    <string>License same as MutatorMath. BSD 3-clause. [test-token: C]</string>
+    <key>descender</key>
+    <integer>-200</integer>
+    <key>familyName</key>
+    <string>MutatorMathTest</string>
+    <key>guidelines</key>
+    <array>
+      <dict>
+        <key>angle</key>
+        <integer>0</integer>
+        <key>identifier</key>
+        <string>bbcXFRAeZO</string>
+        <key>name</key>
+        <string>Guideline Cap Height</string>
+        <key>x</key>
+        <integer>0</integer>
+        <key>y</key>
+        <integer>700</integer>
+      </dict>
+      <dict>
+        <key>angle</key>
+        <real>90.0</real>
+        <key>identifier</key>
+        <string>2QljbewJUL</string>
+        <key>name</key>
+        <string>Guideline Left</string>
+        <key>x</key>
+        <integer>60</integer>
+        <key>y</key>
+        <integer>0</integer>
+      </dict>
+      <dict>
+        <key>angle</key>
+        <integer>0</integer>
+        <key>identifier</key>
+        <string>egYzirLFsS</string>
+        <key>name</key>
+        <string>Guideline Baseline Overshoot</string>
+        <key>x</key>
+        <integer>0</integer>
+        <key>y</key>
+        <integer>-10</integer>
+      </dict>
+    </array>
+    <key>italicAngle</key>
+    <integer>0</integer>
+    <key>openTypeNameLicense</key>
+    <string>License same as MutatorMath. BSD 3-clause. [test-token: C]</string>
+    <key>openTypeOS2TypoAscender</key>
+    <integer>700</integer>
+    <key>openTypeOS2TypoDescender</key>
+    <integer>-200</integer>
+    <key>openTypeOS2VendorID</key>
+    <string>LTTR</string>
+    <key>styleMapFamilyName</key>
+    <string></string>
+    <key>styleMapStyleName</key>
+    <string>regular</string>
+    <key>styleName</key>
+    <string>LightCondensed</string>
+    <key>unitsPerEm</key>
+    <integer>1000</integer>
+    <key>versionMajor</key>
+    <integer>1</integer>
+    <key>versionMinor</key>
+    <integer>2</integer>
+    <key>xHeight</key>
+    <integer>500</integer>
+    <key>year</key>
+    <integer>2004</integer>
+  </dict>
+</plist>

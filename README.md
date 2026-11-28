@@ -1,49 +1,59 @@
-# Fontra Pak
+# Forkra
 
-Fontra Pak is a cross-platform, standalone, bundled [Fontra](https://github.com/fontra/fontra) application for desktop use.
+Forkra is an open, non-commercial fork of the type design application
+[Fontra](https://github.com/fontra/fontra) and its desktop host
+[Fontra Pak](https://github.com/fontra/fontra-pak).
 
-## Download
+Forkra standalone runs on Windows only for now.
 
-Binaries for MacOS (11 and up), Windows (10 and up) and Ubuntu x86_64 can be [downloaded under releases](https://github.com/fontra/fontra-pak/releases/latest).
+The editor code lives in the [Forkra repository](https://github.com/froggo-gfx/forkra).
+This repository holds the desktop host and the packaging.
 
-For Linux, there are more options, such as `flatpak` and `snap`: https://docs.fontra.xyz/how-tos/installation/installing-fontra-pak-linux/
+## Build the Windows app
 
-## Run locally from source
+You need Python 3.11 or higher, Git and Node.js. In a virtual environment, install the requirements. This downloads the Fontra fork and bundles its client:
 
-To run the main program directly, set up a Python 3.11 (or higher) virtual environment, install the requirements from `requirements.txt`, then run:
+```
+pip install -r requirements.txt -r requirements-dev.txt
+```
 
+> [!NOTE]
+> The standalone app needs the Microsoft Edge WebView2 runtime. It comes with Windows 11, and the app installs it at launch if it's missing.
+
+To build the standalone app, run:
+
+```
+pyinstaller FontraPak.spec -y
+```
+
+To build the standard browser-based version, run:
+
+```
+pyinstaller FontraPak.spec -y -- --type browser
+```
+
+The result is a folder, not a single file. Copy the whole folder to the destination.
+
+
+## Run from source
+
+Set up a Python 3.11 (or higher) virtual environment, install the requirements
+from `requirements.txt`, then run:
+
+    python scripts/fetch_webview2_sdk.py
     python FontraPakMain.py
 
-## Native Linux installation
+To run the browser-based version instead, skip the WebView2 download and run:
 
-Fontra Pak can also be run directly from its Python environment on Linux.
+    python ForkraBrowser.py
 
-This avoids the self-contained PyInstaller bundle and uses the libraries provided by the host system, including the host Qt, Wayland/X11, fontconfig and graphics stack.
 
-To install for the current user:
+## Crash reports
 
-    ./linux/install.sh
+Forkra keeps its logs in `%LOCALAPPDATA%\Forkra\logs` and sends nothing.
 
-The default installation prefix is `~/.local`.
-
-The launcher is installed as:
-
-    ~/.local/bin/fontrapak
-
-A desktop entry is also installed for the graphical desktop environment.
-
-To uninstall:
-
-    ./linux/uninstall.sh
-
-## Build a self-contained application locally
-
-To build a self-contained application, set up a Python 3.11 (or higher) virtual environment, install the requirements from `requirements.txt` and `requirements-dev.txt`, then run:
-
-    pyinstaller FontraPak.spec -y
-
-## How it works
-
-Drop a font file onto application icon, or launch the application, and drop a font file onto the drop area or use the "Open File..." button to choose one. Or use the "New font..." button to create a new font.
-
-https://github.com/fontra/fontra-pak/assets/4246121/a4e8054e-995a-4bcc-ac64-5c8a0ea415aa
+| File | What it holds |
+| --- | --- |
+| `forkra.log` | The window: session summary, failures, page errors |
+| `server.log` | The font server |
+| `forkra-fault.log`, `server-fault.log` | Native faults |
